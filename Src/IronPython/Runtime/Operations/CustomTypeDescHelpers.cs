@@ -91,7 +91,7 @@ namespace IronPython.Runtime.Operations {
 
                     if ((attrSlot != null && ShouldIncludeProperty(attrSlot, attributes)) ||
                         (attrSlot == null && ShouldIncludeInstanceMember(s, attributes))) {
-                        Type attrType = GetAttributeType(self, s, attrSlot);
+                        Type attrType = GetAttributeType(self, s);
                         descrs.Add(new SuperDynamicObjectPropertyDescriptor(s, attrType, self.GetType()));
                     }
                 }
@@ -100,8 +100,7 @@ namespace IronPython.Runtime.Operations {
             return descrs.ToArray();
         }
 
-        private static Type GetAttributeType(object self, string name, PythonTypeSlot? attrSlot) {
-            if (attrSlot is PythonProperty) return typeof(object);
+        private static Type GetAttributeType(object self, string name) {
             try {
                 object attrVal = ObjectOps.__getattribute__(DefaultContext.DefaultCLS, self, name);
                 return (attrVal == null) ? typeof(NoneTypeOps) : attrVal.GetType();
