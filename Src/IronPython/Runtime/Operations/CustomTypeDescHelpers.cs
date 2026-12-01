@@ -88,18 +88,26 @@ namespace IronPython.Runtime.Operations {
 
                     PythonType dt = DynamicHelpers.GetPythonType(self);
                     dt.TryResolveSlot(DefaultContext.DefaultCLS, s, out PythonTypeSlot attrSlot);
-                    object attrVal = ObjectOps.__getattribute__(DefaultContext.DefaultCLS, self, s);
-
-                    Type attrType = (attrVal == null) ? typeof(NoneTypeOps) : attrVal.GetType();
 
                     if ((attrSlot != null && ShouldIncludeProperty(attrSlot, attributes)) ||
                         (attrSlot == null && ShouldIncludeInstanceMember(s, attributes))) {
+                        Type attrType = GetAttributeType(self, s, attrSlot);
                         descrs.Add(new SuperDynamicObjectPropertyDescriptor(s, attrType, self.GetType()));
                     }
                 }
             }
 
             return descrs.ToArray();
+        }
+
+        private static Type GetAttributeType(object self, string name, PythonTypeSlot? attrSlot) {
+            if (attrSlot is PythonProperty) return typeof(object);
+            try {
+                object attrVal = ObjectOps.__getattribute__(DefaultContext.DefaultCLS, self, name);
+                return (attrVal == null) ? typeof(NoneTypeOps) : attrVal.GetType();
+            } catch (Exception) {
+                return typeof(object);
+            }
         }
 
         private static bool ShouldIncludeInstanceMember(string memberName, Attribute[] attributes) {
