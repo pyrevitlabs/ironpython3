@@ -105,7 +105,7 @@ namespace IronPython.Runtime.Operations {
             try {
                 object attrVal = ObjectOps.__getattribute__(DefaultContext.DefaultCLS, self, name);
                 return (attrVal == null) ? typeof(NoneTypeOps) : attrVal.GetType();
-            } catch (Exception) {
+            } catch (Exception ex) when (!(ex is OutOfMemoryException || ex is System.Threading.ThreadAbortException || ex is IronPython.Runtime.Exceptions.SystemExitException || ex is Microsoft.Scripting.KeyboardInterruptException)) {
                 return typeof(object);
             }
         }
