@@ -608,9 +608,7 @@ namespace IronPython.Runtime.Binding {
                         // used provided a dictionary to be expanded
                         exprArgs[_func.Value.ExpandDictPosition] = _dict;
                         if (namedArgs != null) {
-                            foreach (KeyValuePair<string, Expression> kvp in namedArgs) {
-                                MakeDictionaryAddition(kvp);
-                            }
+                            MakeDictionaryAddition(namedArgs);
                         }
                     } else {
                         exprArgs[_func.Value.ExpandDictPosition] = MakeDictionary(namedArgs);
@@ -623,17 +621,24 @@ namespace IronPython.Runtime.Binding {
             }
 
             /// <summary>
-            /// Adds an unbound keyword argument into the dictionary.
+            /// Adds the unbound keyword arguments to the front of the dictionary.
             /// </summary>
-            /// <param name="kvp"></param>
-            private void MakeDictionaryAddition(KeyValuePair<string, Expression> kvp) {
+            private void MakeDictionaryAddition(Dictionary<string, Expression> namedArgs) {
+                var items = new List<Expression>(namedArgs.Count * 2);
+                foreach (KeyValuePair<string, Expression> kvp in namedArgs) {
+                    items.Add(AstUtils.Constant(kvp.Key, typeof(object)));
+                    items.Add(AstUtils.Convert(kvp.Value, typeof(object)));
+                }
+
                 _init.Add(
-                    Ast.Call(
-                        typeof(PythonOps).GetMethod(nameof(PythonOps.AddDictionaryArgument)),
-                        AstUtils.Convert(GetFunctionParam(), typeof(PythonFunction)),
-                        AstUtils.Constant(kvp.Key),
-                        AstUtils.Convert(kvp.Value, typeof(object)),
-                        AstUtils.Convert(_dict, typeof(PythonDictionary))
+                    Ast.Assign(
+                        _dict,
+                        Ast.Call(
+                            typeof(PythonOps).GetMethod(nameof(PythonOps.PrependDictionaryArguments)),
+                            AstUtils.Convert(GetFunctionParam(), typeof(PythonFunction)),
+                            Ast.NewArrayInit(typeof(object), items),
+                            _dict
+                        )
                     )
                 );
             }

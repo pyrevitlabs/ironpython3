@@ -1098,4 +1098,171 @@ class DictTest(IronPythonTestCase):
             class C(metaclass=Meta, **x): pass
             self.assertEqual(C.kwargs, expected)
 
+    def test_insertion_order(self):
+        """https://github.com/IronLanguages/ironpython3/issues/1556"""
+        keys = ['z', None, 3, 'a', (1, 2), 2.5, 'm']
+        d = {}
+        for key in keys: d[key] = key
+        self.assertEqual(list(d), keys)
+        self.assertEqual(list(d.values()), keys)
+        self.assertEqual(list(d.items()), [(key, key) for key in keys])
+        self.assertEqual(list(d.copy()), keys)
+        self.assertEqual(list(dict(d)), keys)
+        self.assertEqual(list(dict.fromkeys(keys)), keys)
+        self.assertEqual(list({key: 1 for key in keys}), keys)
+        self.assertEqual(list({'z': 1, None: 2, 3: 3, 'a': 4}), ['z', None, 3, 'a'])
+        self.assertEqual(repr({'b': 1, 'a': 2}), "{'b': 1, 'a': 2}")
+
+        d['z'] = 0
+        self.assertEqual(list(d), keys)
+        for key in ('z', None, (1, 2), 'm'):
+            del d[key]
+            d[key] = 1
+        self.assertEqual(list(d), [3, 'a', 2.5, 'z', None, (1, 2), 'm'])
+
+        d.update({'new': 1, 'a': 5})
+        self.assertEqual(list(d), [3, 'a', 2.5, 'z', None, (1, 2), 'm', 'new'])
+        d.clear()
+        d['b'] = d['a'] = 1
+        self.assertEqual(list(d), ['b', 'a'])
+
+        d = dict.fromkeys(range(1000))
+        for i in range(0, 1000, 2): del d[i]
+        d.update(dict.fromkeys(range(2000, 1000, -1)))
+        self.assertEqual(list(d), list(range(1, 1000, 2)) + list(range(2000, 1000, -1)))
+
+    def test_popitem_order(self):
+        d = {'b': 1, None: 2, 'a': 3}
+        d['b'] = 4
+        self.assertEqual([d.popitem() for _ in range(3)], [('a', 3), (None, 2), ('b', 4)])
+        self.assertRaises(KeyError, d.popitem)
+
+    def test_overwrite_keeps_key(self):
+        d = {1: 'x'}
+        d[1.0] = d[True] = 'y'
+        self.assertEqual(repr(d), "{1: 'y'}")
+
+    def test_kwargs_order(self):
+        """https://github.com/IronLanguages/ironpython3/issues/1460"""
+        def f(x=None, *args, **kwargs): return list(kwargs)
+        class C(object):
+            def __init__(self, **kwargs): self.order = list(kwargs)
+            def method(self, **kwargs): return list(kwargs)
+
+        d = {'b': 1, 'a': 2}
+        self.assertEqual(f(z=1, y=2, a=3), ['z', 'y', 'a'])
+        self.assertEqual(f(**d), ['b', 'a'])
+        self.assertEqual(f(z=1, y=2, **d), ['z', 'y', 'b', 'a'])
+        self.assertEqual(f(*(1, 2), z=1, **d), ['z', 'b', 'a'])
+        self.assertEqual(f(z=1, x=2, **d), ['z', 'b', 'a'])
+        self.assertEqual(f(z=1, **{'b': 1, 'x': 2, 'a': 3}), ['z', 'b', 'a'])
+        self.assertEqual(eval("f(z=1, **d, y=2)"), ['z', 'b', 'a', 'y'])
+        self.assertEqual(eval("f(**d, z=1)"), ['b', 'a', 'z'])
+        self.assertEqual(eval("f(z=1, **d, y=2, **{'w': 3}, v=4)"), ['z', 'b', 'a', 'y', 'w', 'v'])
+
+        order = []
+        def arg(x):
+            order.append(x)
+            return x
+        eval("f(z=arg(1), **arg({'b': 2}), y=arg(3))")
+        self.assertEqual(order, [1, {'b': 2}, 3])
+
+        def g(x, *, y): return x, y
+        self.assertEqual(eval("g(**{'x': 1}, y=2)"), (1, 2))
+        self.assertEqual(eval("int(**{}, x='1f', base=16)"), 31)
+        c = C()
+        for call in ('f', 'c.method'):
+            with self.assertRaisesRegex(TypeError, r"^(f|method)\(\) got multiple values for keyword argument 'b'$"):
+                eval(call + '(**d, b=1)')
+
+        self.assertEqual(C(z=1, **d).order, ['z', 'b', 'a'])
+        self.assertEqual(C().method(z=1, **d), ['z', 'b', 'a'])
+        self.assertEqual(list(dict(z=1, **d)), ['z', 'b', 'a'])
+        self.assertEqual(d, {'b': 1, 'a': 2})
+        self.assertRaisesRegex(TypeError, "multiple values for keyword argument 'b'", lambda: f(b=1, **d))
+        self.assertRaises(TypeError, lambda: f(**{None: 'str'}))
+
+    def test_eq_mutates_dict(self):
+        class Key(object):
+            def __init__(self, name): self.name = name
+            def __hash__(self): return 1
+            def __eq__(self, other):
+                pending, actions[:] = list(actions), []
+                for action in pending: action()
+                return self.name == other.name
+        actions = []
+
+        def check(d, *names):
+            self.assertEqual([k.name for k in d], list(names))
+            self.assertEqual(len(d), len(names))
+            for name in names: self.assertIn(Key(name), d)
+
+        for count in (1, 50):
+            added = ['n%d' % i for i in range(count)]
+            def add():
+                for name in added: d[Key(name)] = 1
+
+            d = {Key('a'): 1}
+            actions.append(add)
+            d[Key('b')] = 1
+            check(d, 'a', *(added + ['b']))
+
+            d = {Key('a'): 1}
+            d[Key('b')] = 1
+            actions.append(add)
+            del d[Key('b')]
+            check(d, 'a', *added)
+
+        d = {Key('a'): 1}
+        actions.append(lambda: d.__setitem__(Key('b'), 1))
+        d[Key('b')] = 2
+        check(d, 'a', 'b')
+
+        class Counting(Key):
+            __hash__ = Key.__hash__
+            def __eq__(self, other):
+                d['count'] = d.get('count', 0) + 1
+                d['temp'] = 1
+                del d['temp']
+                return self is other
+        d = {}
+        for i in range(5): d[Counting(i)] = i
+        self.assertEqual(len(d), 6)
+        self.assertEqual([v for k, v in d.items() if k != 'count'], list(range(5)))
+
+    def test_concurrent_reads(self):
+        import threading
+        d = {i: i for i in range(5)}
+        errors = []
+        done = threading.Event()
+        def read():
+            while not done.is_set():
+                for i in range(5):
+                    try:
+                        if d[i] != i: errors.append(i)
+                    except KeyError:
+                        pass
+                    except Exception as e:
+                        errors.append(e)
+        threads = [threading.Thread(target=read) for _ in range(3)]
+        for t in threads: t.start()
+        try:
+            for i in range(100000):
+                d.clear()
+                for i in range(4, -1, -1): d[i] = i
+                d[None] = None
+                del d[None]
+        finally:
+            done.set()
+            for t in threads: t.join()
+        self.assertEqual(errors, [])
+
+    @skipUnlessIronPython()
+    def test_none_key_clr_serialization(self):
+        import clr
+        if clr.IsNetCoreApp: self.skipTest("requires BinaryFormatter")
+        d = {'b': 1, None: 2, 'a': 3}
+        res = clr.Deserialize(*clr.Serialize(d))
+        self.assertEqual(list(res.items()), list(d.items()))
+
 run_test(__name__)

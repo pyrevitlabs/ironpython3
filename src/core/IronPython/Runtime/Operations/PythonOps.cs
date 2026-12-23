@@ -1853,6 +1853,18 @@ namespace IronPython.Runtime.Operations {
         }
 
         /// <summary>
+        /// Like DictMergeOne but for a named argument in a call to target
+        /// </summary>
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static void DictMergeNamed(CodeContext context, object? target, PythonDictionary dict, string name, object? value) {
+            if (dict.ContainsKey(name)) {
+                string function = TryGetBoundAttr(context, target, "__name__", out object? targetName) ? $"{targetName}()" : "function";
+                throw TypeError($"{function} got multiple values for keyword argument '{name}'");
+            }
+            dict[name] = value;
+        }
+
+        /// <summary>
         /// DICT_UPDATE
         /// </summary>
         [EditorBrowsable(EditorBrowsableState.Never)]
@@ -2772,6 +2784,17 @@ namespace IronPython.Runtime.Operations {
         public static void AddDictionaryArgument(PythonFunction function, string name, object value, PythonDictionary dict) {
             VerifyUnduplicatedByName(function, name, dict, true);
             dict[name] = value;
+        }
+
+        public static PythonDictionary PrependDictionaryArguments(PythonFunction function, object[] items, PythonDictionary dict) {
+            var res = new PythonDictionary(items.Length / 2 + dict.Count);
+            for (int i = 0; i < items.Length; i += 2) {
+                string name = (string)items[i];
+                VerifyUnduplicatedByName(function, name, dict, true);
+                res[name] = items[i + 1];
+            }
+            dict._storage.CopyTo(ref res._storage);
+            return res;
         }
 
         public static void VerifyUnduplicatedByPosition(PythonFunction function, string name, int position, int listlen) {
