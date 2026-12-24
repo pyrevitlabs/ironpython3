@@ -38,10 +38,12 @@ namespace IronPython.Runtime {
     /// </summary>
     [Serializable]
     internal class CommonDictionaryStorage : DictionaryStorage, ISerializable, IDeserializationCallback {
-        protected Bucket[] _buckets;
+        private Bucket[] _buckets;
+        private int _head = -1;
+        private int _tail = -1;
         private int _count;
+        private int _used;
         private int _version;
-        private NullValue _nullValue;  // value stored in null bucket
 
         private Func<object, int> _hashFunc;
         private Func<object, object, bool> _eqFunc;
@@ -50,6 +52,7 @@ namespace IronPython.Runtime {
         private const int InitialBucketSize = 7;
         private const int ResizeMultiplier = 3;
         private const double Load = .7;
+        private const int MaxRestarts = 6;
 
         // pre-created delegate instances shared by all homogeneous dictionaries for primitive types.
         private static readonly Func<object, int> _primitiveHash = PrimitiveHash, _doubleHash = DoubleHash, _intHash = IntHash, _tupleHash = TupleHash, _genericHash = GenericHash;
@@ -61,6 +64,9 @@ namespace IronPython.Runtime {
         // Marker object used to indicate we have a removed value
         private static readonly object _removed = new object();
 
+        private static readonly object _nullKey = new object();
+        private const int NullHash = -1;
+
         /// <summary>
         /// Creates a new dictionary storage with no buckets
         /// </summary>
@@ -70,7 +76,7 @@ namespace IronPython.Runtime {
         /// Creates a new dictionary storage with buckets
         /// </summary>
         public CommonDictionaryStorage(int count) {
-            _buckets = new Bucket[(int)(count / Load + 2)];
+            AllocateBuckets((int)(count / Load + 2));
         }
 
         /// <summary>
@@ -115,26 +121,13 @@ namespace IronPython.Runtime {
             }
         }
 
-        /// <summary>
-        /// Creates a new dictionary storage with the given set of buckets
-        /// and size.  Used when cloning the dictionary storage.
-        /// </summary>
-        private CommonDictionaryStorage(Bucket[] buckets, int count, Type keyType, Func<object, int> hashFunc, Func<object, object, bool> eqFunc, NullValue nullValue) {
-            _buckets = buckets;
-            _count = count;
-            _keyType = keyType;
-            _hashFunc = hashFunc;
-            _eqFunc = eqFunc;
-            _nullValue = nullValue;
-        }
-
 #if FEATURE_SERIALIZATION
+        private SerializationInfo _serializationInfo;
+
         private CommonDictionaryStorage(SerializationInfo info, StreamingContext context) {
             // remember the serialization info, we'll deserialize when we get the callback.  This
-            // enables special types like DBNull.Value to successfully be deserialized inside of us.  We
-            // store the serialization info in a special bucket so we don't have an extra field just for
-            // serialization
-            _nullValue = new DeserializationNullValue(info);
+            // enables special types like DBNull.Value to successfully be deserialized inside of us.
+            _serializationInfo = info;
         }
 #endif
 
@@ -152,11 +145,7 @@ namespace IronPython.Runtime {
         }
 
         private void AddNull(object value) {
-            if (_nullValue != null) {
-                _nullValue.Value = value;
-            } else {
-                _nullValue = new NullValue(value);
-            }
+            AddWorker(_nullKey, value, NullHash);
         }
 
         public override void AddNoLock(ref DictionaryStorage storage, object key, object value) {
@@ -164,11 +153,11 @@ namespace IronPython.Runtime {
         }
 
         public void AddNoLock(object key, object value) {
-            if (key != null) {
-                if (_buckets == null) {
-                    Initialize();
-                }
+            if (_buckets == null) {
+                Initialize();
+            }
 
+            if (key != null) {
                 if (key.GetType() != _keyType && _keyType != HeterogeneousType) {
                     UpdateHelperFunctions(key.GetType(), key);
                 }
@@ -180,14 +169,7 @@ namespace IronPython.Runtime {
         }
 
         private void AddOne(object key, object value) {
-            if (Add(_buckets, key, value)) {
-                _count++;
-
-                if (_count >= (_buckets.Length * Load)) {
-                    // grow the hash table
-                    EnsureSize((int)(_buckets.Length / Load) * ResizeMultiplier);
-                }
-            }
+            AddWorker(key, value, Hash(key));
         }
 
         private void UpdateHelperFunctions(Type t, object key) {
@@ -250,22 +232,34 @@ namespace IronPython.Runtime {
                 return;
             }
 
+            Rebuild(newSize);
+        }
+
+        private void Rebuild(int newSize) {
             Bucket[] oldBuckets = _buckets;
             Bucket[] newBuckets = new Bucket[newSize];
+            int head = -1;
+            int tail = -1;
 
-            for (int i = 0; i < oldBuckets.Length; i++) {
-                Bucket curBucket = oldBuckets[i];
-                if (curBucket.Key != null && curBucket.Key != _removed) {
-                    AddWorker(newBuckets, curBucket.Key, curBucket.Value, curBucket.HashCode);
+            for (int i = _head; i != -1; i = NextLive(oldBuckets, i)) {
+                int index = StartIndex(newBuckets, oldBuckets[i].HashCode);
+                while (newBuckets[index].Key != null) {
+                    index = ProbeNext(newBuckets, index);
                 }
+
+                newBuckets[index] = oldBuckets[i];
+                Append(newBuckets, index, ref head, ref tail);
             }
 
+            _head = head;
+            _tail = tail;
+            _used = _count;
             _buckets = newBuckets;
         }
 
         public override void EnsureCapacityNoLock(int size) {
             if (_buckets == null) {
-                _buckets = new Bucket[(int)(size / Load) + 1];
+                AllocateBuckets((int)(size / Load) + 1);
             } else {
                 EnsureSize((int)(size / Load));
             }
@@ -276,71 +270,117 @@ namespace IronPython.Runtime {
         /// must check if the buckets are empty first.
         /// </summary>
         private void Initialize() {
-            _buckets = new Bucket[InitialBucketSize];
+            AllocateBuckets(InitialBucketSize);
+        }
+
+        private void AllocateBuckets(int size) {
+            _head = -1;
+            _tail = -1;
+            _used = 0;
+            _buckets = new Bucket[size];
+        }
+
+        private static void Append(Bucket[] buckets, int index, ref int head, ref int tail) {
+            buckets[index].Next = -1;
+            if (tail == -1) {
+                head = index;
+            } else {
+                buckets[tail].Next = index;
+            }
+            tail = index;
         }
 
         /// <summary>
-        /// Add helper that works over a single set of buckets.  Used for
-        /// both the normal add case as well as the resize case.
-        /// </summary>
-        private bool Add(Bucket[] buckets, object key, object value) {
-            int hc = Hash(key);
-
-            return AddWorker(buckets, key, value, hc);
-        }
-
-        /// <summary>
-        /// Add helper which adds the given key/value (where the key is not null) with
+        /// Add helper which adds the given key/value (where a null key is passed as _nullKey) with
         /// a pre-computed hash code.
         /// </summary>
-        protected bool AddWorker(Bucket[] buckets, object/*!*/ key, object value, int hc) {
+        private void AddWorker(object/*!*/ key, object value, int hc) {
             Debug.Assert(key != null);
+            int restarts = 0;
 
+        restart:
+            Bucket[] buckets = _buckets;
             Debug.Assert(_count < buckets.Length);
-            int startIndex = hc % buckets.Length;
 
             // scan forward for matching key first
-            int index = startIndex;
-            int firstUsableIndex = -1;
+            int index = StartIndex(buckets, hc);
             for (; ; ) {
                 Bucket cur = buckets[index];
                 if (cur.Key == null) {
                     // no entry was ever here, nothing more to probe
-                    if (firstUsableIndex == -1) {
-                        firstUsableIndex = index;
-                    }
                     break;
-                } else if (cur.Key == _removed) {
-                    // we recycled this bucket, so need to continue walking to see if a following bucket matches
-                    if (firstUsableIndex == -1) {
-                        // retain the index of the first recycled bucket, in case we need it later
-                        firstUsableIndex = index;
+                } else if (cur.Key != _removed) {
+                    bool isMatch = Object.ReferenceEquals(key, cur.Key);
+                    if (!isMatch && cur.HashCode == hc) {
+                        isMatch = _eqFunc(key, cur.Key);
+                        if (buckets != _buckets) {
+                            PrepareRestart(ref restarts);
+                            goto restart;
+                        }
+                        isMatch = isMatch && buckets[index].Key == cur.Key;
                     }
-                } else if (Object.ReferenceEquals(key, cur.Key) || (cur.HashCode == hc && _eqFunc(key, cur.Key))) {
-                    // this bucket is a key match
-                    _version++;
-                    buckets[index].Value = value;
-                    return false;
+
+                    if (isMatch) {
+                        // this bucket is a key match
+                        _version++;
+                        buckets[index].Value = value;
+                        return;
+                    }
                 }
 
                 // keep walking
                 index = ProbeNext(buckets, index);
-
-                // if we ended up doing a full scan, then this means the key is not already in use and there are
-                // only recycled buckets available -- nothing more to probe
-                if (index == startIndex) {
-                    break;
-                }
             }
 
-            // the key wasn't found, but we did find a fresh or recycled (unused) bucket
+            // the key wasn't found, but we did find a fresh (unused) bucket
             _version++;
-            buckets[firstUsableIndex].HashCode = hc;
-            buckets[firstUsableIndex].Value = value;
-            buckets[firstUsableIndex].Key = key;
+            buckets[index].HashCode = hc;
+            buckets[index].Value = value;
+            Volatile.Write(ref buckets[index].Key, key);
+            Append(buckets, index, ref _head, ref _tail);
+            _count++;
+            _used++;
 
-            return true;
+            RebuildIfFull();
         }
+
+        private void RebuildIfFull() {
+            if (_used < _buckets.Length * Load) {
+                return;
+            }
+
+            // grow the hash table, or just drop the removed buckets if there are enough of them
+            Rebuild(_used == _count
+                ? (int)(_buckets.Length / Load) * ResizeMultiplier
+                : Math.Max(_buckets.Length, (int)(_count / Load) * 2));
+        }
+
+        /// <summary>
+        /// Called when a key comparison has caused the buckets to be replaced, so the search needs to
+        /// start over. Changes to the buckets in place don't need that, as removed buckets are not
+        /// reused and so any added key is still ahead of the search.
+        ///
+        /// Grows the hash table if this happens repeatedly, to make room for the changes made by the
+        /// comparisons of a whole search, and gives up if that doesn't help.
+        /// </summary>
+        private void PrepareRestart(ref int restarts) {
+            if (++restarts > MaxRestarts) {
+                Rebuild(Math.Max(InitialBucketSize, (int)(_count / Load) * 2));
+                throw PythonOps.RuntimeError("dictionary changed during key comparison");
+            }
+            if (restarts > 1) {
+                EnsureSize(_buckets.Length * 2);
+            }
+        }
+
+        private static int NextLive(Bucket[] buckets, int index) {
+            do {
+                index = buckets[index].Next;
+            } while (index != -1 && buckets[index].Key == _removed);
+            return index;
+        }
+
+        private static int StartIndex(Bucket[] buckets, int hc) => (hc & Int32.MaxValue) % buckets.Length;
 
         private static int ProbeNext(Bucket[] buckets, int index) {
             // probe to next bucket
@@ -399,14 +439,7 @@ namespace IronPython.Runtime {
         }
 
         private bool TryRemoveNull(out object value) {
-            if (_nullValue != null) {
-                value = _nullValue.Value;
-                _nullValue = null;
-                return true;
-            } else {
-                value = null;
-                return false;
-            }
+            return TryRemoveNoLock(_nullKey, _genericEquals, NullHash, out value);
         }
 
         private bool TryRemoveNoLock(object/*!*/ key, out object value) {
@@ -427,7 +460,7 @@ namespace IronPython.Runtime {
             return TryRemoveNoLock(key, eqFunc, hc, out value);
         }
 
-        protected bool TryRemoveNoLock(object/*!*/ key, Func<object, object, bool> eqFunc, int hc, out object value) {
+        private bool TryRemoveNoLock(object/*!*/ key, Func<object, object, bool> eqFunc, int hc, out object value) {
             Debug.Assert(key != null);
 
             if (_buckets == null) {
@@ -435,28 +468,46 @@ namespace IronPython.Runtime {
                 return false;
             }
 
-            int index = hc % _buckets.Length;
+            int restarts = 0;
+
+        restart:
+            Bucket[] buckets = _buckets;
+            int index = StartIndex(buckets, hc);
             int startIndex = index;
             do {
-                Bucket bucket = _buckets[index];
+                Bucket bucket = buckets[index];
                 if (bucket.Key == null) {
                     break;
-                } else if (
-                    Object.ReferenceEquals(key, bucket.Key) ||
-                    (bucket.Key != _removed &&
-                    bucket.HashCode == hc &&
-                    eqFunc(key, bucket.Key))) {
-                    value = bucket.Value;
+                }
+
+                bool isMatch = Object.ReferenceEquals(key, bucket.Key);
+                if (!isMatch && bucket.Key != _removed && bucket.HashCode == hc) {
+                    isMatch = eqFunc(key, bucket.Key);
+                    if (buckets != _buckets) {
+                        PrepareRestart(ref restarts);
+                        goto restart;
+                    }
+                    isMatch = isMatch && buckets[index].Key == bucket.Key;
+                }
+
+                if (isMatch) {
+                    value = buckets[index].Value;
                     _version++;
-                    _buckets[index].Key = _removed;
+                    buckets[index].Key = _removed;
                     Thread.MemoryBarrier();
-                    _buckets[index].Value = null;
+                    buckets[index].Value = null;
+                    if (index == _head) {
+                        _head = NextLive(buckets, index);
+                        if (_head == -1) {
+                            _tail = -1;
+                        }
+                    }
                     _count--;
 
                     return true;
                 }
 
-                index = ProbeNext(_buckets, index);
+                index = ProbeNext(buckets, index);
             } while (index != startIndex);
             value = null;
             return false;
@@ -487,10 +538,9 @@ namespace IronPython.Runtime {
                 return TryGetValue(_buckets, key, out value);
             }
 
-            NullValue nv = _nullValue;
-            if (nv != null) {
-                value = nv.Value;
-                return true;
+            Bucket[] buckets = _buckets;
+            if (_count > 0 && buckets != null) {
+                return TryGetValue(buckets, _nullKey, NullHash, _genericEquals, out value);
             }
 
             value = null;
@@ -524,20 +574,23 @@ namespace IronPython.Runtime {
             return false;
         }
 
-        protected static bool TryGetValue(Bucket[] buckets, object key, int hc, Func<object, object, bool> eqFunc, out object value) {
-            int index = hc % buckets.Length;
+        private static bool TryGetValue(Bucket[] buckets, object key, int hc, Func<object, object, bool> eqFunc, out object value) {
+            int index = StartIndex(buckets, hc);
             int startIndex = index;
             do {
-                Bucket bucket = buckets[index];
-                if (bucket.Key == null) {
+                ref Bucket bucket = ref buckets[index];
+                object bucketKey = Volatile.Read(ref bucket.Key);
+                if (bucketKey == null) {
                     break;
-                } else if (
-                    Object.ReferenceEquals(key, bucket.Key) ||
-                    (bucket.Key != _removed &&
-                    bucket.HashCode == hc &&
-                    eqFunc(key, bucket.Key))) {
-                    value = bucket.Value;
-                    return true;
+                }
+
+                bool isSame = Object.ReferenceEquals(key, bucketKey);
+                if (isSame || (bucketKey != _removed && bucket.HashCode == hc)) {
+                    object bucketValue = Volatile.Read(ref bucket.Value);
+                    if (bucket.Key == bucketKey && (isSame || eqFunc(key, bucketKey))) {
+                        value = bucketValue;
+                        return true;
+                    }
                 }
 
                 index = ProbeNext(buckets, index);
@@ -552,11 +605,7 @@ namespace IronPython.Runtime {
         /// </summary>
         public override int Count {
             get {
-                int res = _count;
-                if (_nullValue != null) {
-                    res++;
-                }
-                return res;
+                return _count;
             }
         }
 
@@ -571,82 +620,44 @@ namespace IronPython.Runtime {
             lock (this) {
                 if (_buckets != null) {
                     _version++;
-                    _buckets = new Bucket[8];
+                    AllocateBuckets(8);
                     _count = 0;
                 }
-                _nullValue = null;
             }
         }
 
         public override List<KeyValuePair<object, object>> GetItems() {
             lock (this) {
-                List<KeyValuePair<object, object>> res = new List<KeyValuePair<object, object>>(_count + (_nullValue != null ? 1 : 0));
-                if (_count > 0) {
-                    for (int i = 0; i < _buckets.Length; i++) {
-                        Bucket curBucket = _buckets[i];
-                        if (curBucket.Key != null && curBucket.Key != _removed) {
-                            res.Add(new KeyValuePair<object, object>(curBucket.Key, curBucket.Value));
-                        }
-                    }
-                }
-
-                if (_nullValue != null) {
-                    res.Add(new KeyValuePair<object, object>(null, _nullValue.Value));
+                List<KeyValuePair<object, object>> res = new List<KeyValuePair<object, object>>(_count);
+                for (int i = _head; i != -1; i = NextLive(_buckets, i)) {
+                    res.Add(new KeyValuePair<object, object>(ToKey(_buckets[i].Key), _buckets[i].Value));
                 }
                 return res;
             }
         }
 
-        public override IEnumerator<KeyValuePair<object, object>> GetEnumerator() {
-            lock (this) {
-                if (_count > 0) {
-                    for (int i = 0; i < _buckets.Length; i++) {
-                        Bucket curBucket = _buckets[i];
-                        if (curBucket.Key != null && curBucket.Key != _removed) {
-                            yield return new KeyValuePair<object, object>(curBucket.Key, curBucket.Value);
-                        }
-                    }
-                }
-
-                if (_nullValue != null) {
-                    yield return new KeyValuePair<object, object>(null, _nullValue.Value);
-                }
-            }
-        }
+        private static object ToKey(object/*!*/ bucketKey) => bucketKey == _nullKey ? null : bucketKey;
 
         public override IEnumerable<object>/*!*/ GetKeys() {
-            Bucket[] buckets = _buckets;
             lock (this) {
-                object[] res = new object[Count];
+                object[] res = new object[_count];
                 int index = 0;
-                if (buckets != null) {
-                    for (int i = 0; i < buckets.Length; i++) {
-                        Bucket curBucket = buckets[i];
-                        if (curBucket.Key != null && curBucket.Key != _removed) {
-                            res[index++] = curBucket.Key;
-                        }
-                    }
+                for (int i = _head; i != -1; i = NextLive(_buckets, i)) {
+                    res[index++] = ToKey(_buckets[i].Key);
                 }
-
-                if (_nullValue != null) {
-                    res[index++] = null;
-                }
-
                 return res;
             }
         }
 
         public override bool HasNonStringAttributes() {
             lock (this) {
-                var nullValue = _nullValue;
-                if (nullValue != null && !(nullValue.Value is string) && !(nullValue.Value is Extensible<string>)) {
+                if (TryGetValue(null, out _)) {
                     return true;
                 }
-                if (_keyType != typeof(string) && _keyType != null && _count > 0 && _keyType != typeof(Extensible<string>) && !_keyType.IsSubclassOf(typeof(Extensible<string>))) {
-                    for (int i = 0; i < _buckets.Length; i++) {
-                        Bucket curBucket = _buckets[i];
-
-                        if (curBucket.Key != null && curBucket.Key != _removed && !(curBucket.Key is string) && !(curBucket.Key is Extensible<string>)) {
+                if (_keyType != typeof(string) && _keyType != null && _keyType != typeof(Extensible<string>) && !_keyType.IsSubclassOf(typeof(Extensible<string>))) {
+                    for (int i = _head; i != -1; i = NextLive(_buckets, i)) {
+                        object key = _buckets[i].Key;
+                        if (!(key is string) && !(key is Extensible<string>)) {
                             return true;
                         }
                     }
@@ -662,26 +673,30 @@ namespace IronPython.Runtime {
         public override DictionaryStorage Clone() {
             lock (this) {
                 if (_buckets == null) {
-                    if (_nullValue != null) {
-                        return new CommonDictionaryStorage(null, 1, _keyType, _hashFunc, _eqFunc, new NullValue(_nullValue.Value));
-                    }
-
                     return new CommonDictionaryStorage();
                 }
 
-                Bucket[] resBuckets = new Bucket[_buckets.Length];
-                for (int i = 0; i < _buckets.Length; i++) {
-                    if (_buckets[i].Key != null) {
-                        resBuckets[i] = _buckets[i];
-                    }
-                }
-
-                NullValue nv = null;
-                if (_nullValue != null) {
-                    nv = new NullValue(_nullValue.Value);
-                }
-                return new CommonDictionaryStorage(resBuckets, _count, _keyType, _hashFunc, _eqFunc, nv);
+                return new CommonDictionaryStorage {
+                    _buckets = CloneBuckets(),
+                    _head = _head,
+                    _tail = _tail,
+                    _count = _count,
+                    _used = _used,
+                    _hashFunc = _hashFunc,
+                    _eqFunc = _eqFunc,
+                    _keyType = _keyType
+                };
             }
+        }
+
+        /// <summary>
+        /// Copies the buckets, for a snapshot which can't be changed by the comparisons of
+        /// arbitrary keys.
+        /// </summary>
+        private Bucket[] CloneBuckets() {
+            var buckets = new Bucket[_buckets.Length];
+            Array.Copy(_buckets, buckets, buckets.Length);
+            return buckets;
         }
 
         public override void CopyTo(ref DictionaryStorage/*!*/ into) {
@@ -701,16 +716,12 @@ namespace IronPython.Runtime {
                 }
             }
 
-            var nullValue = _nullValue;
-            if (nullValue != null) {
-                into.Add(ref into, null, nullValue.Value);
-            }
             return into;
         }
 
         private void CommonCopyTo(CommonDictionaryStorage into) {
             if (into._buckets == null) {
-                into._buckets = new Bucket[_buckets.Length];
+                into.AllocateBuckets(_buckets.Length);
             } else {
                 int curSize = into._buckets.Length;
                 int newSize = (int)((_count + into._count) / Load) + 2;
@@ -721,30 +732,23 @@ namespace IronPython.Runtime {
             }
 
             if (into._keyType == null) {
-                into._keyType = _keyType;
                 into._hashFunc = _hashFunc;
                 into._eqFunc = _eqFunc;
-            } else if (into._keyType != _keyType) {
+                Volatile.Write(ref into._keyType, _keyType);
+            } else if (_keyType != null && into._keyType != _keyType) {
                 into.SetHeterogeneousSites();
             }
 
-            for (int i = 0; i < _buckets.Length; i++) {
-                Bucket curBucket = _buckets[i];
-
-                if (curBucket.Key != null &&
-                    curBucket.Key != _removed &&
-                    into.AddWorker(into._buckets, curBucket.Key, curBucket.Value, curBucket.HashCode)) {
-                    into._count++;
-                }
+            Bucket[] buckets = into._keyType == typeof(string) ? _buckets : CloneBuckets();
+            for (int i = _head; i != -1; i = NextLive(buckets, i)) {
+                into.AddWorker(buckets[i].Key, buckets[i].Value, buckets[i].HashCode);
             }
         }
 
         private void UncommonCopyTo(ref DictionaryStorage into) {
-            for (int i = 0; i < _buckets.Length; i++) {
-                Bucket curBucket = _buckets[i];
-                if (curBucket.Key != null && curBucket.Key != _removed) {
-                    into.AddNoLock(ref into, curBucket.Key, curBucket.Value);
-                }
+            Bucket[] buckets = _keyType == typeof(string) && into is EmptyDictionaryStorage ? _buckets : CloneBuckets();
+            for (int i = _head; i != -1; i = NextLive(buckets, i)) {
+                into.AddNoLock(ref into, ToKey(buckets[i].Key), buckets[i].Value);
             }
         }
 
@@ -763,16 +767,11 @@ namespace IronPython.Runtime {
         /// Bucket is not serializable because it stores the computed hash
         /// code which could change between serialization and deserialization.
         /// </summary>
-        protected struct Bucket {
+        private struct Bucket {
             public object Key;          // the key to be hashed
             public object Value;        // the value associated with the key
             public int HashCode;        // the hash code of the contained key.
-
-            public Bucket(int hashCode, object key, object value) {
-                HashCode = hashCode;
-                Key = key;
-                Value = value;
-            }
+            public int Next;
         }
 
         #region Hash/Equality Delegates
@@ -824,41 +823,11 @@ namespace IronPython.Runtime {
 
         #endregion
 
-        [Serializable]
-        private class NullValue {
-            public object Value;
-
-            public NullValue(object value) {
-                Value = value;
-            }
-        }
 #if FEATURE_SERIALIZATION
-
-        /// <summary>
-        /// Special marker NullValue used during deserialization to not add
-        /// an extra field to the dictionary storage type.
-        /// </summary>
-        private class DeserializationNullValue : NullValue {
-            public SerializationInfo/*!*/ SerializationInfo {
-                get {
-                    return (SerializationInfo)Value;
-                }
-            }
-
-            public DeserializationNullValue(SerializationInfo info)
-                : base(info) {
-            }
-        }
-
-        private DeserializationNullValue GetDeserializationBucket() {
-            return _nullValue as DeserializationNullValue;
-        }
-
         #region ISerializable Members
 
         public void GetObjectData(SerializationInfo info, StreamingContext context) {
             info.AddValue("buckets", GetItems());
-            info.AddValue("nullvalue", _nullValue);
         }
 
         #endregion
@@ -866,31 +835,19 @@ namespace IronPython.Runtime {
         #region IDeserializationCallback Members
 
         void IDeserializationCallback.OnDeserialization(object sender) {
-            DeserializationNullValue bucket = GetDeserializationBucket();
-            if (bucket == null) {
+            SerializationInfo info = _serializationInfo;
+            if (info == null) {
                 // we've received multiple OnDeserialization callbacks, only
                 // deserialize after the 1st one
                 return;
             }
 
-            SerializationInfo info = bucket.SerializationInfo;
-            _buckets = null;
-            _nullValue = null;
+            _serializationInfo = null;
 
             var buckets = (List<KeyValuePair<object, object>>)info.GetValue("buckets", typeof(List<KeyValuePair<object, object>>));
 
             foreach (KeyValuePair<object, object> kvp in buckets) {
                 Add(kvp.Key, kvp.Value);
-            }
-
-            NullValue nullVal = null;
-            try {
-                nullVal = (NullValue)info.GetValue("nullvalue", typeof(NullValue));
-            } catch (SerializationException) {
-                // for compatibility with dictionary serialized in 2.6.
-            }
-            if (nullVal != null) {
-                _nullValue = new NullValue(nullVal);
             }
         }
 
