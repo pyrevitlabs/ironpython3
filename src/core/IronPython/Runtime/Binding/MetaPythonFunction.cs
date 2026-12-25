@@ -274,6 +274,7 @@ namespace IronPython.Runtime.Binding {
 
             private readonly List<ParameterExpression>/*!*/ _temps; // temporary variables allocated to create the rule
             private ParameterExpression _dict, _params, _paramsLen; // splatted dictionary & params + the initial length of the params array, null if not provided.
+            private Expression _userDict, _userDictCopy;
             private List<Expression> _init;                         // a set of initialization code (e.g. creating a list for the params array)
             private Expression _error;                              // a custom error expression if the default needs to be overridden.
             private bool _extractedParams;                          // true if we needed to extract a parameter from the parameter list.
@@ -419,7 +420,7 @@ namespace IronPython.Runtime.Binding {
 
                     switch (Signature.GetArgumentKind(i)) {
                         case ArgumentType.Dictionary:
-                            _args[parameterIndex] = MakeDictionaryCopy(_args[parameterIndex]);
+                            _args[parameterIndex] = PrepareDictionaryCopy(_args[parameterIndex]);
                             continue;
 
                         case ArgumentType.List:
@@ -490,6 +491,10 @@ namespace IronPython.Runtime.Binding {
             private bool FinishArguments(Expression[] exprArgs, List<Expression> paramsArgs, Dictionary<string, Expression> namedArgs) {
                 var normalArgumentCount = _func.Value.NormalArgumentCount;
                 var normalNoDefaults = normalArgumentCount - _func.Value.Defaults.Length;
+
+                if (_dict != null) {
+                    MakeDictionaryCopy(_func.Value.ExpandDictPosition != -1 ? namedArgs : null);
+                }
 
                 for (int i = 0; i < normalArgumentCount; i++) {
                     var argName = _func.Value.ArgNames[i];
@@ -607,11 +612,6 @@ namespace IronPython.Runtime.Binding {
                     if (_dict != null) {
                         // used provided a dictionary to be expanded
                         exprArgs[_func.Value.ExpandDictPosition] = _dict;
-                        if (namedArgs != null) {
-                            foreach (KeyValuePair<string, Expression> kvp in namedArgs) {
-                                MakeDictionaryAddition(kvp);
-                            }
-                        }
                     } else {
                         exprArgs[_func.Value.ExpandDictPosition] = MakeDictionary(namedArgs);
                     }
@@ -623,17 +623,31 @@ namespace IronPython.Runtime.Binding {
             }
 
             /// <summary>
-            /// Adds an unbound keyword argument into the dictionary.
+            /// Copies the user dictionary, adding the unbound keyword arguments (if any) to the front of the copy.
             /// </summary>
-            /// <param name="kvp"></param>
-            private void MakeDictionaryAddition(KeyValuePair<string, Expression> kvp) {
+            private void MakeDictionaryCopy(Dictionary<string, Expression> namedArgs) {
+                EnsureInit();
+
+                if (namedArgs == null) {
+                    _init.Add(Ast.Assign(_dict, _userDictCopy));
+                    return;
+                }
+
+                var items = new List<Expression>(namedArgs.Count * 2);
+                foreach (KeyValuePair<string, Expression> kvp in namedArgs) {
+                    items.Add(AstUtils.Constant(kvp.Key, typeof(object)));
+                    items.Add(AstUtils.Convert(kvp.Value, typeof(object)));
+                }
+
                 _init.Add(
-                    Ast.Call(
-                        typeof(PythonOps).GetMethod(nameof(PythonOps.AddDictionaryArgument)),
-                        AstUtils.Convert(GetFunctionParam(), typeof(PythonFunction)),
-                        AstUtils.Constant(kvp.Key),
-                        AstUtils.Convert(kvp.Value, typeof(object)),
-                        AstUtils.Convert(_dict, typeof(PythonDictionary))
+                    Ast.Assign(
+                        _dict,
+                        Ast.Call(
+                            typeof(PythonOps).GetMethod(nameof(PythonOps.PrependDictionaryArguments)),
+                            AstUtils.Convert(GetFunctionParam(), typeof(PythonFunction)),
+                            Ast.NewArrayInit(typeof(object), items),
+                            _userDict
+                        )
                     )
                 );
             }
@@ -903,16 +917,14 @@ namespace IronPython.Runtime.Binding {
             }
 
             /// <summary>
-            /// Called when the user is expanding a dictionary - we copy the user
+            /// Called when the user is expanding a dictionary - we will copy the user
             /// dictionary and verify that it contains only valid string names.
             /// </summary>
-            private DynamicMetaObject/*!*/ MakeDictionaryCopy(DynamicMetaObject/*!*/ userDict) {
+            private DynamicMetaObject/*!*/ PrepareDictionaryCopy(DynamicMetaObject/*!*/ userDict) {
                 Debug.Assert(_dict == null);
 
                 userDict = userDict.Restrict(userDict.GetLimitType());
                 _temps.Add(_dict = Ast.Variable(typeof(PythonDictionary), "$dict"));                
-
-                EnsureInit();
 
                 string methodName;
                 if (typeof(PythonDictionary).IsAssignableFrom(userDict.GetLimitType())) {
@@ -923,16 +935,9 @@ namespace IronPython.Runtime.Binding {
                     methodName = nameof(PythonOps.CopyAndVerifyUserMapping);
                 }
 
-                _init.Add(
-                    Ast.Assign(
-                        _dict,
-                        Ast.Call(
-                            typeof(PythonOps).GetMethod(methodName),
-                            GetFunctionParam(),
-                            AstUtils.Convert(userDict.Expression, userDict.GetLimitType())
-                        )
-                    )
-                );
+                Expression dict = AstUtils.Convert(userDict.Expression, userDict.GetLimitType());
+                _userDictCopy = Ast.Call(typeof(PythonOps).GetMethod(methodName), GetFunctionParam(), dict);
+                _userDict = methodName == nameof(PythonOps.CopyAndVerifyPythonDictionary) ? dict : _userDictCopy;
                 return userDict;
             }
 

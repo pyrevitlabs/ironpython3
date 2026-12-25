@@ -58,6 +58,13 @@ namespace IronPython.Runtime.Operations {
             return new ConstantDictionaryStorage(new CommonDictionaryStorage(SwapPairs(data), false));
         }
 
+        [Obsolete("Use PrependDictionaryArguments")]
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static void AddDictionaryArgument(PythonFunction function, string name, object value, PythonDictionary dict) {
+            VerifyUnduplicatedByName(function, name, dict, true);
+            dict[name] = value;
+        }
+
         // turns value/key pairs into key/value pairs
         private static object[] SwapPairs(object[] data) {
             var res = new object[data.Length];

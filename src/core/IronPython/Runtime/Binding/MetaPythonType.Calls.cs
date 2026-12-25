@@ -469,6 +469,7 @@ namespace IronPython.Runtime.Binding {
                         CodeContext
                     ),
                     _ctor.Targets,
+                    BindingRestrictions.Empty,
                     _creating.Name
                 );
             }

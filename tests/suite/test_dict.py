@@ -1301,4 +1301,167 @@ class DictTest(IronPythonTestCase):
         res = clr.Deserialize(*clr.Serialize(d))
         self.assertEqual(list(res.items()), list(d.items()))
 
+    def test_kwargs_order(self):
+        """https://github.com/IronLanguages/ironpython3/issues/1460"""
+        def f(x=None, *args, **kwargs): return list(kwargs)
+        class C(object):
+            def __init__(self, **kwargs): self.order = list(kwargs)
+            def method(self, **kwargs): return list(kwargs)
+
+        d = {'b': 1, 'a': 2}
+        self.assertEqual(f(z=1, y=2, a=3), ['z', 'y', 'a'])
+        self.assertEqual(f(**d), ['b', 'a'])
+        self.assertEqual(f(z=1, y=2, **d), ['z', 'y', 'b', 'a'])
+        self.assertEqual(f(*(1, 2), z=1, **d), ['z', 'b', 'a'])
+        self.assertEqual(f(z=1, x=2, **d), ['z', 'b', 'a'])
+        self.assertEqual(f(z=1, **{'b': 1, 'x': 2, 'a': 3}), ['z', 'b', 'a'])
+        self.assertEqual(eval("f(z=1, **d, y=2)"), ['z', 'b', 'a', 'y'])
+        self.assertEqual(eval("f(**d, z=1)"), ['b', 'a', 'z'])
+        self.assertEqual(eval("f(z=1, **d, y=2, **{'w': 3}, v=4)"), ['z', 'b', 'a', 'y', 'w', 'v'])
+
+        order = []
+        def arg(x):
+            order.append(x)
+            return x
+        eval("f(z=arg(1), **arg({'b': 2}), y=arg(3))")
+        self.assertEqual(order, [1, {'b': 2}, 3])
+
+        def g(x, *, y): return x, y
+        self.assertEqual(eval("g(**{'x': 1}, y=2)"), (1, 2))
+        self.assertEqual(eval("int(**{}, x='1f', base=16)"), 31)
+        c = C()
+        for call in ('f', 'c.method'):
+            with self.assertRaisesRegex(TypeError, r"^(f|method)\(\) got multiple values for keyword argument 'b'$"):
+                eval(call + '(**d, b=1)')
+
+        self.assertEqual(C(z=1, **d).order, ['z', 'b', 'a'])
+        self.assertEqual(C().method(z=1, **d), ['z', 'b', 'a'])
+        self.assertEqual(list(dict(z=1, **d)), ['z', 'b', 'a'])
+        self.assertEqual(d, {'b': 1, 'a': 2})
+        self.assertRaisesRegex(TypeError, "multiple values for keyword argument 'b'", lambda: f(b=1, **d))
+        self.assertRaises(TypeError, lambda: f(**{None: 'str'}))
+
+    def test_unpack_non_mapping_error(self):
+        def f(**kwargs): return kwargs
+        for call in ("f(**None)", "f(**None, a=1)", "f(a=1, **None)", "f(**{}, **None)"):
+            with self.assertRaisesRegex(TypeError, r"^f\(\) argument after \*\* must be a mapping, not NoneType$"):
+                eval(call)
+        with self.assertRaisesRegex(TypeError, r"^int\(\) argument after \*\* must be a mapping, not NoneType$"):
+            eval("int(**None, x=1)")
+
+    def test_kwargs_mutated_by_later_argument(self):
+        def f(**kwargs): return list(kwargs.items())
+        d = {'name': 1, 'a': 2}
+        self.assertEqual(eval("f(**d, name=d.pop('name'))"), [('a', 2), ('name', 1)])
+
+    def test_kwargs_mixed_with_named(self):
+        class Mapping(dict):
+            def keys(self): return ['a']
+            def __iter__(self): return iter(['a'])
+            def __getitem__(self, key): return key.upper()
+        class UserMapping(object):
+            def keys(self): return ['b', 'a']
+            def __getitem__(self, key): return key.upper()
+        def f(x=None, **kwargs): return x, list(kwargs.items())
+
+        d = {'b': 1, 'x': 2, 'a': 3}
+        self.assertEqual(f(z=0, **d), (2, [('z', 0), ('b', 1), ('a', 3)]))
+        self.assertEqual(d, {'b': 1, 'x': 2, 'a': 3})
+        self.assertEqual(f(z=0, **Mapping(a=1, b=2)), (None, [('z', 0), ('a', 'A')]))
+        self.assertEqual(f(z=0, **UserMapping()), (None, [('z', 0), ('b', 'B'), ('a', 'A')]))
+        self.assertEqual(f(z=0, **{}), (None, [('z', 0)]))
+        self.assertRaisesRegex(TypeError, "keywords must be strings", lambda: f(z=0, **{1: 2}))
+        self.assertRaisesRegex(TypeError, "multiple values for keyword argument 'a'", lambda: f(a=0, **d))
+
+    def test_kwargs_order_same_call_site(self):
+        import functools
+        def update(d):
+            res = {}
+            res.update(**d)
+            return res
+        for f in (lambda d: dict(**d), lambda d: functools.partial(id, **d).keywords, update, lambda d: (lambda **kw: kw)(**d)):
+            for keys in ('abc', 'cab', 'bca', 'abc'):
+                self.assertEqual(list(f({key: 1 for key in keys})), list(keys))
+
+    def test_kwargs_order_clr_dictionary(self):
+        import operator
+        from System import Object
+        from System.Collections.Generic import Dictionary
+        def make(keys):
+            res = Dictionary[Object, Object]()
+            for key in keys: res[key] = 1
+            return res
+        def update(**kwargs):
+            res = {}
+            operator.methodcaller('update', **kwargs)(res)
+            return res
+        for f in (lambda d: dict(**d), lambda d: (lambda **kw: kw)(**d), lambda d: update(**d)):
+            for keys in ('abc', 'cab', 'bca', 'abc'):
+                self.assertEqual(list(f(make(keys))), list(keys))
+
+    def test_unpack_clr_dictionary(self):
+        """https://github.com/IronLanguages/ironpython3/issues/1174"""
+        from System.Collections.Generic import Dictionary
+        def f(x=None, **kwargs): return x, list(kwargs.items())
+        d = Dictionary[str, int]()
+        d.Add('b', 1)
+        d.Add('a', 2)
+        self.assertEqual(f(**d), (None, [('b', 1), ('a', 2)]))
+        self.assertEqual(f(z=0, **d), (None, [('z', 0), ('b', 1), ('a', 2)]))
+        self.assertEqual(eval("f(**d, z=0)"), (None, [('b', 1), ('a', 2), ('z', 0)]))
+        self.assertEqual(eval("f(**d, x=0)"), (0, [('b', 1), ('a', 2)]))
+        self.assertEqual(eval("f(**{'z': 0}, **d)"), (None, [('z', 0), ('b', 1), ('a', 2)]))
+        self.assertEqual(eval("list({'z': 0, **d}.items())"), [('z', 0), ('b', 1), ('a', 2)])
+        with self.assertRaisesRegex(TypeError, "multiple values for keyword argument 'a'"):
+            eval("f(**d, a=0)")
+        n = Dictionary[int, int]()
+        n.Add(1, 2)
+        self.assertEqual(eval("{**n}"), {1: 2})
+        with self.assertRaisesRegex(TypeError, "keywords must be strings"):
+            eval("f(**n, a=0)")
+
+    def test_unpack_uses_keys(self):
+        import collections, types
+        def f(**kwargs): return list(kwargs.items())
+        d = collections.OrderedDict([('a', 1), ('b', 2)])
+        d.move_to_end('a')
+        proxy = types.MappingProxyType(d)
+        self.assertEqual(eval("list({**proxy}.items())"), [('b', 2), ('a', 1)])
+        self.assertEqual(eval("f(**proxy, x=0)"), [('b', 2), ('a', 1), ('x', 0)])
+
+    def test_unpack_clr_dictionary_subclass_uses_keys(self):
+        from System.Collections.Generic import Dictionary
+        class D(Dictionary[str, int]):
+            def keys(self): return ['a']
+            def __getitem__(self, key): return 42
+        def f(**kwargs): return list(kwargs.items())
+        d = D()
+        d.Add('a', 1)
+        d.Add('b', 2)
+        self.assertEqual(eval("{**d}"), {'a': 42})
+        self.assertEqual(eval("f(**d, x=0)"), [('a', 42), ('x', 0)])
+
+    def test_kwargs_changed_by_other_thread(self):
+        import threading
+        def f(**kwargs): return kwargs['z']
+        shared = {'q%d' % i: i for i in range(40)}
+        done = threading.Event()
+        def change():
+            while not done.is_set():
+                shared['z'] = 2
+                del shared['z']
+        thread = threading.Thread(target=change)
+        thread.start()
+        results = set()
+        try:
+            for _ in range(50000):
+                try:
+                    results.add(f(z=1, **shared))
+                except TypeError:
+                    pass
+        finally:
+            done.set()
+            thread.join()
+        self.assertLessEqual(results, {1})
+
 run_test(__name__)

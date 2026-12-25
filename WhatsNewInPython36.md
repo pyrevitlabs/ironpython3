@@ -16,7 +16,7 @@ New Features
 - [ ] [PEP 529][]: Change Windows filesystem encoding to UTF-8
 - [ ] [PEP 528][]: Change Windows console encoding to UTF-8
 - [ ] [PEP 520][]: Preserving Class Attribute Definition Order
-- [ ] [PEP 468][]: Preserving Keyword Argument Order
+- [x] [PEP 468][]: Preserving Keyword Argument Order
 - [ ] [PEP 523][]: Adding a frame evaluation API to CPython
 
 Other Language Changes

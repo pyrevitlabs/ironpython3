@@ -1822,16 +1822,41 @@ namespace IronPython.Runtime.Operations {
         /// </summary>
         [EditorBrowsable(EditorBrowsableState.Never)]
         public static void DictMerge(CodeContext context, PythonDictionary dict, object? item) {
+            if (!TryDictMerge(context, dict, item)) {
+                throw TypeError($"'{PythonOps.GetPythonTypeName(item)}' object is not a mapping");
+            }
+        }
+
+        /// <summary>
+        /// Like DictMerge but for an argument after ** in a call to target
+        /// </summary>
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static void DictMergeArgument(CodeContext context, object? target, PythonDictionary dict, object? item) {
+            if (!TryDictMerge(context, dict, item)) {
+                throw TypeError($"{GetCallTargetName(context, target)} argument after ** must be a mapping, not {PythonOps.GetPythonTypeName(item)}");
+            }
+        }
+
+        private static string GetCallTargetName(CodeContext context, object? target)
+            => TryGetBoundAttr(context, target, "__name__", out object? name) ? $"{name}()" : "function";
+
+        private static bool TryDictMerge(CodeContext context, PythonDictionary dict, object? item) {
             if (item is PythonDictionary pyDict && !pyDict.TreatAsMapping) {
                 foreach (KeyValuePair<object?, object?> kvp in pyDict._storage.GetItems()) {
                     DictMergeOne(context, dict, kvp.Key, kvp.Value);
                 }
-                return;
+                return true;
             }
 
             // call dict.keys()
             if (!PythonTypeOps.TryInvokeUnaryOperator(context, item, "keys", out object keys)) {
-                throw TypeError($"'{PythonOps.GetPythonTypeName(item)}' object is not a mapping");
+                if (item is IDictionary clrDict) {
+                    foreach (DictionaryEntry entry in clrDict) {
+                        DictMergeOne(context, dict, entry.Key, entry.Value);
+                    }
+                    return true;
+                }
+                return false;
             }
 
             // enumerate the keys getting their values
@@ -1841,6 +1866,7 @@ namespace IronPython.Runtime.Operations {
                 object? value = PythonOps.GetIndex(context, item, key);
                 DictMergeOne(context, dict, key, value);
             }
+            return true;
         }
 
         /// <summary>
@@ -1855,6 +1881,17 @@ namespace IronPython.Runtime.Operations {
         }
 
         /// <summary>
+        /// Like DictMergeOne but for a named argument in a call to target
+        /// </summary>
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static void DictMergeNamed(CodeContext context, object? target, PythonDictionary dict, string name, object? value) {
+            if (dict.ContainsKey(name)) {
+                throw TypeError($"{GetCallTargetName(context, target)} got multiple values for keyword argument '{name}'");
+            }
+            dict[name] = value;
+        }
+
+        /// <summary>
         /// DICT_UPDATE
         /// </summary>
         [EditorBrowsable(EditorBrowsableState.Never)]
@@ -1866,6 +1903,12 @@ namespace IronPython.Runtime.Operations {
 
             // call dict.keys()
             if (!PythonTypeOps.TryInvokeUnaryOperator(context, item, "keys", out object keys)) {
+                if (item is IDictionary clrDict) {
+                    foreach (DictionaryEntry entry in clrDict) {
+                        dict[entry.Key] = entry.Value;
+                    }
+                    return;
+                }
                 throw TypeError($"'{PythonOps.GetPythonTypeName(item)}' object is not a mapping");
             }
 
@@ -2784,9 +2827,24 @@ namespace IronPython.Runtime.Operations {
                 argCnt);
         }
 
-        public static void AddDictionaryArgument(PythonFunction function, string name, object value, PythonDictionary dict) {
-            VerifyUnduplicatedByName(function, name, dict, true);
-            dict[name] = value;
+        public static PythonDictionary PrependDictionaryArguments(PythonFunction function, object[] items, PythonDictionary dict) {
+            if (dict.TreatAsMapping) {
+                dict = CopyAndVerifyUserMapping(function, dict);
+            }
+
+            List<KeyValuePair<object?, object?>> dictItems = dict._storage.GetItems();
+            var res = new PythonDictionary(items.Length / 2 + dictItems.Count);
+            for (int i = 0; i < items.Length; i += 2) {
+                res._storage.AddNoLock(ref res._storage, items[i], items[i + 1]);
+            }
+            foreach (KeyValuePair<object?, object?> kvp in dictItems) {
+                string name = GetKeywordName(kvp.Key) ?? throw TypeError("{0}() keywords must be strings", function.__name__);
+                if (res._storage.TryGetValue(kvp.Key, out _)) {
+                    throw MultipleKeywordArgumentError(function, name);
+                }
+                res._storage.AddNoLock(ref res._storage, kvp.Key, kvp.Value);
+            }
+            return res;
         }
 
         public static void VerifyUnduplicatedByPosition(PythonFunction function, string name, int position, int listlen) {
@@ -2978,6 +3036,35 @@ namespace IronPython.Runtime.Operations {
 
             return true;
         }
+
+        /// <summary>
+        /// Makes the dictionary for a keyword arguments parameter. The names which come from the
+        /// expanded dictionary are put in its order, after any other ones.
+        /// </summary>
+        public static Dictionary<TKey, TValue> MakeKeywordDictionary<TKey, TValue>(string[] names, object?[] values, IDictionary expanded) where TKey : notnull {
+            int next = 0;
+            while (next < names.Length && !expanded.Contains(names[next])) {
+                next++;
+            }
+
+            IDictionaryEnumerator ie = expanded.GetEnumerator();
+            while (next < names.Length && ie.MoveNext()) {
+                int index = Array.IndexOf(names, GetKeywordName(ie.Key), next);
+                if (index == -1) continue;
+
+                string name = names[index];
+                object? value = values[index];
+                names[index] = names[next];
+                values[index] = values[next];
+                names[next] = name;
+                values[next] = value;
+                next++;
+            }
+
+            return BinderOps.MakeDictionary<TKey, TValue>(names, values);
+        }
+
+        internal static string? GetKeywordName(object? key) => key as string ?? (key as Extensible<string>)?.Value;
 
         public static object PythonFunctionGetMember(PythonFunction function, string name) {
             if (function._dict != null && function._dict.TryGetValue(name, out object res)) {

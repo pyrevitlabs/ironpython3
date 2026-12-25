@@ -60,6 +60,59 @@ namespace IronPython.Runtime.Binding {
             _registeredInterfaceExtensions = binder._registeredInterfaceExtensions;
         }
 
+        public new DynamicMetaObject CallMethod(DefaultOverloadResolver resolver, IList<MethodBase> targets, BindingRestrictions restrictions, string name = null)
+            => CallMethod(resolver, targets, restrictions, name, NarrowingLevel.None, NarrowingLevel.All, out _);
+
+        /// <summary>
+        /// Calls the method, ensuring that the keyword arguments from an expanded dictionary are passed
+        /// in the order they have in the dictionary at the time of the call.
+        /// </summary>
+        public new DynamicMetaObject CallMethod(DefaultOverloadResolver resolver, IList<MethodBase> targets, BindingRestrictions restrictions, string name,
+            NarrowingLevel minLevel, NarrowingLevel maxLevel, out BindingTarget target) {
+            DynamicMetaObject res = base.CallMethod(resolver, targets, restrictions, name, minLevel, maxLevel, out target);
+
+            int index = resolver.Signature.IndexOf(ArgumentType.Dictionary);
+            if (index == -1) return res;
+
+            DynamicMetaObject dict = resolver.Arguments[resolver.CallType == CallTypes.ImplicitInstance ? index + 1 : index];
+            if (dict.Value is not IDictionary) return res;
+
+            return new DynamicMetaObject(
+                new KeywordOrderRewriter(dict.Expression).Visit(res.Expression),
+                res.Restrictions.Merge(BindingRestrictionsHelpers.GetRuntimeTypeRestriction(dict.Expression, dict.GetLimitType()))
+            );
+        }
+
+        /// <summary>
+        /// The names of the keyword arguments are constants in a rule, but the rule is used for any
+        /// dictionary with the same names. So replaces the creation of the dictionary for the parameter
+        /// with one which gets the order from the expanded dictionary.
+        /// </summary>
+        private sealed class KeywordOrderRewriter : ExpressionVisitor {
+            private readonly Expression _dict;
+
+            public KeywordOrderRewriter(Expression dict) {
+                _dict = dict;
+            }
+
+            protected override Expression VisitExtension(Expression node) => node;
+
+            protected override Expression VisitMethodCall(MethodCallExpression node) {
+                if (node.Method.DeclaringType == typeof(BinderOps) && node.Method.Name is nameof(BinderOps.MakeDictionary) or nameof(BinderOps.MakeReadOnlyDictionary)) {
+                    return AstUtils.Convert(
+                        Ast.Call(
+                            typeof(PythonOps).GetMethod(nameof(PythonOps.MakeKeywordDictionary)).MakeGenericMethod(node.Method.GetGenericArguments()),
+                            node.Arguments[0],
+                            node.Arguments[1],
+                            AstUtils.Convert(_dict, typeof(IDictionary))
+                        ),
+                        node.Type
+                    );
+                }
+                return base.VisitMethodCall(node);
+            }
+        }
+
         public override Expression/*!*/ ConvertExpression(Expression/*!*/ expr, Type/*!*/ toType, ConversionResultKind kind, OverloadResolverFactory factory) {
             ContractUtils.RequiresNotNull(expr, nameof(expr));
             ContractUtils.RequiresNotNull(toType, nameof(toType));
